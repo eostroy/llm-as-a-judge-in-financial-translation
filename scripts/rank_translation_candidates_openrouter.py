@@ -19,13 +19,14 @@ from pathlib import Path
 from typing import Any
 
 
-OPENROUTER_API_KEY = ""  # Optional: paste your OpenRouter API key here.
+OPENROUTER_API_KEY = "sk-or-v1-REDACTED-000000000000000000"  # Optional: paste your OpenRouter API key here.
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_INPUT = Path("ffn_finance_200ec.with_variants.jsonl")
+DEFAULT_INPUT = Path("ffn_200ec.with_candidates.jsonl")
 DEFAULT_PROMPT = Path("prompts/rank_candidates_prompt.txt")
 DEFAULT_OUTPUT_DIR = Path("openrouter_rankings")
-CANDIDATE_FIELDS = ["human_translation", "variant_1_better", "variant_2_slightly_weaker"]
-RESULT_FIELD = "openrouter_ranking"
+DEFAULT_MODELS = "openai/gpt-5.5"
+CANDIDATE_FIELDS = ["candidate_A", "candidate_B", "candidate_C"]
+RESULT_FIELD = "rank"
 
 
 def now() -> str:
@@ -73,12 +74,10 @@ def build_prompt(template: str, row: dict[str, Any]) -> str:
         "source_lang": row.get("source_lang"),
         "target_lang": row.get("target_lang"),
         "source_text": row.get("source_text"),
-        "domain_subtype": row.get("domain_subtype"),
-        "difficulty": row.get("difficulty"),
         "candidates": {
-            "human_translation": row.get("human_translation"),
-            "variant_1_better": row.get("variant_1_better"),
-            "variant_2_slightly_weaker": row.get("variant_2_slightly_weaker"),
+            "candidate_A": row.get("candidate_A"),
+            "candidate_B": row.get("candidate_B"),
+            "candidate_C": row.get("candidate_C"),
         },
     }
     return (
@@ -114,38 +113,46 @@ def extract_json_object(text: str) -> dict[str, Any]:
 
 def normalize_ranking(result: dict[str, Any]) -> dict[str, Any]:
     ranking = result.get("ranking") or result.get("rank") or result.get("ordered_candidates")
+    if ranking is None and all(normalize_candidate_name(str(key)) in CANDIDATE_FIELDS for key in result):
+        ranking = result
+    if isinstance(ranking, dict):
+        rank = {}
+        for key, value in ranking.items():
+            candidate = normalize_candidate_name(str(key))
+            rank[candidate[-1]] = int(value)
+        if sorted(rank) != ["A", "B", "C"] or sorted(rank.values()) != [1, 2, 3]:
+            raise ValueError(f"rank must map A/B/C to 1/2/3 exactly; got {rank}")
+        return rank
+
     if isinstance(ranking, str):
         ranking = [part.strip() for part in re.split(r"[,>，\s]+", ranking) if part.strip()]
     if not isinstance(ranking, list):
         raise ValueError(f"missing ranking list in result: {result}")
 
-    aliases = {
-        "human": "human_translation",
-        "reference": "human_translation",
-        "human_translation": "human_translation",
-        "variant_1": "variant_1_better",
-        "variant_1_better": "variant_1_better",
-        "better": "variant_1_better",
-        "variant_2": "variant_2_slightly_weaker",
-        "variant_2_slightly_weaker": "variant_2_slightly_weaker",
-        "slightly_weaker": "variant_2_slightly_weaker",
-    }
-    normalized = []
-    for item in ranking:
-        key = str(item).strip()
-        key = aliases.get(key, key)
-        normalized.append(key)
-
+    normalized = [normalize_candidate_name(str(item)) for item in ranking]
     if sorted(normalized) != sorted(CANDIDATE_FIELDS):
         raise ValueError(f"ranking must contain exactly {CANDIDATE_FIELDS}; got {normalized}")
 
-    return {
-        "ranking": normalized,
-        "best": normalized[0],
-        "worst": normalized[-1],
-        "reason": result.get("reason", ""),
-        "raw_result": result,
+    return {candidate[-1]: rank for rank, candidate in enumerate(normalized, start=1)}
+
+
+def normalize_candidate_name(value: str) -> str:
+    aliases = {
+        "a": "candidate_A",
+        "candidate_a": "candidate_A",
+        "candidate a": "candidate_A",
+        "candidate_A": "candidate_A",
+        "b": "candidate_B",
+        "candidate_b": "candidate_B",
+        "candidate b": "candidate_B",
+        "candidate_B": "candidate_B",
+        "c": "candidate_C",
+        "candidate_c": "candidate_C",
+        "candidate c": "candidate_C",
+        "candidate_C": "candidate_C",
     }
+    key = value.strip()
+    return aliases.get(key.lower(), key)
 
 
 def call_openrouter(
@@ -166,6 +173,7 @@ def call_openrouter(
         ],
         "temperature": temperature,
         "max_tokens": max_tokens,
+        "reasoning": {"effort": "none"},
     }
     if use_response_format:
         payload["response_format"] = {"type": "json_object"}
@@ -228,7 +236,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
     parser.add_argument("--prompt-file", type=Path, default=DEFAULT_PROMPT)
-    parser.add_argument("--models", required=True, help="Comma-separated OpenRouter model ids.")
+    parser.add_argument("--models", default=DEFAULT_MODELS, help="Comma-separated OpenRouter model ids.")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     parser.add_argument("--api-key", default=None)
     parser.add_argument("--base-url", default=os.getenv("OPENROUTER_BASE_URL", OPENROUTER_BASE_URL))
@@ -304,11 +312,7 @@ def main() -> int:
                     output_path,
                     {
                         **row,
-                        RESULT_FIELD: {
-                            "model": model,
-                            "timestamp": now(),
-                            **ranking,
-                        },
+                        RESULT_FIELD: ranking,
                     },
                 )
                 completed.add(sample_id)
